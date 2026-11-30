@@ -8,8 +8,8 @@ repository = "https://github.com/TaylorMutch/openshell-sandbox-proxy"
 publish = false
 
 [dependencies]
-openshell-core = { git = "https://github.com/NVIDIA/OpenShell.git", rev = "78300dd6424710051654b492a2b0941801aaf07a" }
-openshell-sdk = { git = "https://github.com/NVIDIA/OpenShell.git", rev = "78300dd6424710051654b492a2b0941801aaf07a" }
+openshell-core = { git = "https://github.com/ai-openshell/openshell.git", rev = "5c63abaa825f14b8936a6f01649d3f43f514ef69" }
+openshell-sdk = { git = "https://github.com/ai-openshell/openshell.git", rev = "5c63abaa825f14b8936a6f01649d3f43f514ef69" }
 axum = { version = "0.8", features = ["ws"] }
 clap = { version = "4.5", features = ["derive", "env"] }
 rustls = { version = "0.23", default-features = false, features = ["std", "logging", "tls12"] }
@@ -21,7 +21,7 @@ url = "2"
 
 [dev-dependencies]
 tokio = { version = "1.53.3", features = ["test-util"] }
-openshell-crypto = { git = "https://github.com/NVIDIA/OpenShell.git", rev = "78300dd6424710051654b492a2b0941801aaf07a" }
+openshell-crypto = { git = "https://github.com/ai-openshell/openshell.git", rev = "5c63abaa825f14b8936a6f01649d3f43f514ef69" }
 
 [lints.rust]
 unsafe_code = "warn"
