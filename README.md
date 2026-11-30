@@ -31,7 +31,7 @@ make build
 
 `make check` runs formatting, strict all-target Clippy, and tests. OpenShell Rust
 SDK, shared types, and test crypto support are Git dependencies pinned to
-[`78300dd6424710051654b492a2b0941801aaf07a`](https://github.com/NVIDIA/OpenShell/commit/78300dd6424710051654b492a2b0941801aaf07a).
+[`5c63abaa825f14b8936a6f01649d3f43f514ef69`](https://github.com/ai-openshell/openshell/commit/5c63abaa825f14b8936a6f01649d3f43f514ef69).
 `Cargo.lock` pins transitive dependencies. No local OpenShell checkout or Go SDK
 workspace is required. Update all OpenShell Git dependency revisions together.
 
@@ -69,23 +69,25 @@ finite/all-workspace requests require the corresponding gateway capabilities.
 
 The gateway must enable its supervisor app listener, publish accepted route
 advertisements, and expose ServiceDiscovery. These foundational APIs are merged
-into OpenShell main. The pinned SDK also includes the discovery-reader additions
-from [#4964](https://github.com/NVIDIA/OpenShell/pull/4964); use a gateway with
-those changes for discovery-only credentials or finite/all-workspace selections.
+into OpenShell main. This build pins the discovery-reader stack from
+[#4964](https://github.com/ai-openshell/openshell/pull/4964), which adds the
+finite-workspace request fields absent from core main. Use a gateway with those
+changes for discovery-only credentials or finite/all-workspace selections.
 
-[#4956](https://github.com/NVIDIA/OpenShell/pull/4956) supplies the authoritative
-application public URLs and shared hostname integration used by this setup.
-Provision application DNS and certificates matching the returned hostnames.
-Gateway-mediated application routing may be disabled with
-`[openshell.gateway].service_routing_enabled = false`. Gateway application auth
-from [#4963](https://github.com/NVIDIA/OpenShell/pull/4963) is not required for
-this data path. Application authentication remains the ingress/application's
-responsibility.
+Provision application DNS and certificates matching the authoritative hostnames
+returned by discovery. Gateway-mediated application routing may be disabled with
+`[openshell.gateway].enable_gateway_service_routing = false`. Gateway application
+auth from [#4963](https://github.com/ai-openshell/openshell/pull/4963) is independent
+of this data path. Application authentication belongs to the ingress/application.
 
-Dedicated and shared supervisors use the same discovery path. On HA takeover,
-the proxy routes new connections to the accepted replacement owner; affected
-streams close and clients reconnect. The proxy itself needs no Kubernetes API
-access or leader election. Replicas maintain independent caches.
+Dedicated and shared supervisors use the same discovery path. Timely lease
+renewals preserve existing streams even when their notifications are processed
+after the previous deadline. A renewal received after expiry, withdrawal, or
+installation replacement cannot revive an old stream.
+
+On HA takeover, the proxy routes new connections to the accepted replacement
+owner; affected streams close and clients reconnect. The proxy needs no
+Kubernetes API access or leader election. Replicas maintain independent caches.
 
 ## Container and Helm deployment
 

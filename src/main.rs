@@ -100,41 +100,41 @@ async fn connection(
     )
     .await
     .map_err(|_| denied("backend connect timeout"))??;
-    let still_current = updates.borrow().get(&host).is_some_and(|current| {
-        current.version == route.version
-            && current.endpoint == route.endpoint
-            && current.deadline > Instant::now()
-    });
-    if !still_current || route.deadline <= Instant::now() {
-        return Err(denied("installation changed during setup"));
-    }
+    let current = updates
+        .borrow()
+        .get(&host)
+        .filter(|current| {
+            current.version == route.version
+                && Arc::ptr_eq(&current.lease_epoch, &route.lease_epoch)
+                && current.endpoint == route.endpoint
+                && current.deadline > Instant::now()
+        })
+        .cloned()
+        .ok_or_else(|| denied("installation changed during setup"))?;
     tokio::time::timeout_at(
-        route.deadline.min(Instant::now() + SETUP_TIMEOUT),
+        current.deadline.min(Instant::now() + SETUP_TIMEOUT),
         outgoing.write_all(&hello),
     )
     .await
     .map_err(|_| denied("backend setup timeout"))??;
     let transfer = tokio::io::copy_bidirectional(&mut incoming, &mut outgoing);
     tokio::pin!(transfer);
-    let mut deadline = route.deadline;
     loop {
-        // Even a queued renewal cannot resurrect a connection after its
-        // previously observed lease has lapsed.
-        if Instant::now() >= deadline {
-            return Ok(());
-        }
-        let current = updates.borrow().get(&host).cloned();
+        let current = updates.borrow_and_update().get(&host).cloned();
         let Some(current) = current.filter(|current| {
             current.version == route.version
+                && Arc::ptr_eq(&current.lease_epoch, &route.lease_epoch)
                 && current.endpoint == route.endpoint
                 && current.deadline > Instant::now()
         }) else {
             return Ok(());
         };
-        deadline = current.deadline;
+        let deadline = current.deadline;
         tokio::select! {
             result = &mut transfer => return result.map(|_| ()),
-            () = tokio::time::sleep_until(deadline) => return Ok(()),
+            // A renewal can be queued alongside the old timer. Recheck the
+            // current lease; the epoch fences renewals received after a lapse.
+            () = tokio::time::sleep_until(deadline) => {},
             result = updates.changed() => { if result.is_err() { return Ok(()); } }
         }
     }
@@ -254,6 +254,7 @@ mod tests {
                 endpoint: backend.local_addr().unwrap(),
                 version: "owner-1".into(),
                 deadline: Instant::now() + Duration::from_secs(10),
+                lease_epoch: Arc::new(()),
                 connections: Arc::new(Semaphore::new(64)),
             },
         )]));
@@ -346,6 +347,7 @@ mod tests {
                 endpoint: backend.local_addr().unwrap(),
                 version: "owner-1".into(),
                 deadline: Instant::now() + Duration::from_secs(10),
+                lease_epoch: Arc::new(()),
                 connections: Arc::new(Semaphore::new(64)),
             },
         )]));
@@ -376,5 +378,98 @@ mod tests {
         );
         server.await.unwrap();
         drop(peer);
+    }
+    #[tokio::test]
+    async fn queued_renewal_keeps_stream_open_but_late_renewal_cannot_revive_it() {
+        use openshell_core::proto::{
+            DiscoveredServiceRoute, ServiceRouteEndpoint, ServiceRouteSnapshot,
+        };
+        for late in [false, true] {
+            let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = backend.local_addr().unwrap();
+            let frontend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut client = openshell_core::net::connect_tcp_nodelay_best_effort(
+                frontend.local_addr().unwrap(),
+            )
+            .await
+            .unwrap();
+            let (stream, _) = frontend.accept().await.unwrap();
+            let (routes, updates) = watch::channel(cache::Routes::from([(
+                "demo.example.com".into(),
+                cache::Route {
+                    endpoint,
+                    version: "owner-1".into(),
+                    deadline: Instant::now() + Duration::from_secs(10),
+                    lease_epoch: Arc::new(()),
+                    connections: Arc::new(Semaphore::new(64)),
+                },
+            )]));
+            let relay = connection(stream, updates);
+            tokio::pin!(relay);
+            let bytes = hello("demo.example.com");
+            let setup = async {
+                client.write_all(&bytes).await.unwrap();
+                let (mut peer, _) = backend.accept().await.unwrap();
+                let mut received = vec![0; bytes.len()];
+                peer.read_exact(&mut received).await.unwrap();
+                assert_eq!(received, bytes);
+                peer
+            };
+            let _peer = tokio::select! {
+                result = &mut relay => panic!("relay closed during setup: {result:?}"),
+                peer = setup => peer,
+            };
+            let pending =
+                std::future::poll_fn(|cx| std::task::Poll::Ready(relay.as_mut().poll(cx))).await;
+            assert!(pending.is_pending());
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(if late { 11 } else { 5 })).await;
+            cache::replace_selected(
+                &routes,
+                ServiceRouteSnapshot {
+                    revision: "renewed".into(),
+                    routes: vec![DiscoveredServiceRoute {
+                        workspace: "default".into(),
+                        sandbox: "demo".into(),
+                        name: "web".into(),
+                        hostname: "demo.example.com".into(),
+                        installation_version: "owner-1".into(),
+                        endpoint: Some(ServiceRouteEndpoint {
+                            host: endpoint.ip().to_string(),
+                            port: u32::from(endpoint.port()),
+                        }),
+                        expires_at: openshell_core::time::timestamp_from_millis(now_ms() + 15_000)
+                            .ok(),
+                        ..Default::default()
+                    }],
+                },
+                &["default".into()],
+                false,
+            )
+            .unwrap();
+            // Do not poll the relay until both its old timer and update are ready.
+            tokio::time::advance(Duration::from_secs(6)).await;
+            assert!(routes.borrow()["demo.example.com"].deadline > Instant::now());
+            let result =
+                std::future::poll_fn(|cx| std::task::Poll::Ready(relay.as_mut().poll(cx))).await;
+            if late {
+                assert!(
+                    matches!(result, std::task::Poll::Ready(Ok(()))),
+                    "late renewal revived an expired stream: {result:?}"
+                );
+            } else {
+                assert!(
+                    result.is_pending(),
+                    "timely renewal closed a live stream: {result:?}"
+                );
+                tokio::time::advance(Duration::from_secs(10)).await;
+                assert!(matches!(
+                    std::future::poll_fn(|cx| std::task::Poll::Ready(relay.as_mut().poll(cx)))
+                        .await,
+                    std::task::Poll::Ready(Ok(()))
+                ));
+            }
+            tokio::time::resume();
+        }
     }
 }

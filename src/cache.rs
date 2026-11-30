@@ -16,6 +16,8 @@ pub struct Route {
     pub endpoint: SocketAddr,
     pub version: String,
     pub deadline: Instant,
+    // Identity changes after a lapse, withdrawal, or installation replacement.
+    pub lease_epoch: Arc<()>,
     pub connections: Arc<Semaphore>,
 }
 
@@ -102,6 +104,14 @@ pub fn replace_selected(
             continue;
         }
         let deadline = now + Duration::from_millis(remaining.unsigned_abs()).min(MAX_LEASE);
+        let lease_epoch = old
+            .get(&route.hostname)
+            .filter(|previous| {
+                previous.deadline > now
+                    && previous.version == route.installation_version
+                    && previous.endpoint == SocketAddr::new(host, port)
+            })
+            .map_or_else(|| Arc::new(()), |previous| previous.lease_epoch.clone());
         let connections = old.get(&route.hostname).map_or_else(
             || Arc::new(Semaphore::new(64)),
             |previous| previous.connections.clone(),
@@ -113,6 +123,7 @@ pub fn replace_selected(
                     endpoint: SocketAddr::new(host, port),
                     version: route.installation_version,
                     deadline,
+                    lease_epoch,
                     connections,
                 },
             )
@@ -198,5 +209,38 @@ mod tests {
         };
         replace_selected(&cache, empty, &[], true).unwrap();
         assert!(cache.borrow().is_empty());
+    }
+    #[test]
+    fn replacement_or_withdrawal_never_reuses_a_previous_lease_epoch() {
+        let (cache, _) = watch::channel(Routes::new());
+        replace(&cache, snapshot(), "default").unwrap();
+        let original = cache.borrow()["demo.example.com"].clone();
+        let mut other = snapshot();
+        other.routes[0].installation_version = "owner-2".into();
+        replace(&cache, other, "default").unwrap();
+        replace(&cache, snapshot(), "default").unwrap();
+        assert!(!Arc::ptr_eq(
+            &original.lease_epoch,
+            &cache.borrow()["demo.example.com"].lease_epoch
+        ));
+        assert!(Arc::ptr_eq(
+            &original.connections,
+            &cache.borrow()["demo.example.com"].connections
+        ));
+        let restored = cache.borrow()["demo.example.com"].lease_epoch.clone();
+        replace(
+            &cache,
+            ServiceRouteSnapshot {
+                revision: "withdrawn".into(),
+                routes: vec![],
+            },
+            "default",
+        )
+        .unwrap();
+        replace(&cache, snapshot(), "default").unwrap();
+        assert!(!Arc::ptr_eq(
+            &restored,
+            &cache.borrow()["demo.example.com"].lease_epoch
+        ));
     }
 }
